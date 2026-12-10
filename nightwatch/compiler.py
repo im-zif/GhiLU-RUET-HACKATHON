@@ -34,17 +34,17 @@ PROVIDERS = {
 # entries: provider:model or provider:model@reasoning_effort. Entries whose key is not set are skipped,
 # and at startup entries whose model the provider does not list are dropped (see discover_models).
 DEFAULT_STACK = ",".join([
+    # order set from tests/check_models.py on 10 Dec: the Groq models were correct and fastest
     "groq:openai/gpt-oss-120b@low",
-    "gemini:gemini-3.8-flash@low",
-    "groq:openai/gpt-oss-20b@low",
-    "gemini:gemini-3.7-flash@low",
-    "zai:glm-4.7-flash",
     "groq:qwen/qwen3.8-27b",
-    "gemini:gemini-3.6-flash@minimal",
-    "zai:glm-4.5-flash",
+    "groq:openai/gpt-oss-20b@low",
+    "gemini:gemini-3.8-flash@low",
+    "gemini:gemini-flash-latest@low",
+    "gemini:gemini-3.5-flash@low",
+    "zai:glm-5.3-flash",
+    "zai:glm-4.7-flash",
     "gemini:gemini-2.5-flash",
-    "gemini:gemini-3.5-flash-lite@minimal",
-    "groq:llama-3.3-70b-versatile",
+    "gemini:gemini-3.7-flash@low",
     "nvidia:minimaxai/minimax-m3.1-flash",
     "nvidia:moonshotai/kimi-k3.1-pro",
     "openrouter:z-ai/glm-4.7-flash:free",
@@ -286,6 +286,8 @@ async def compile_ruleset(rs: dict) -> list[dict]:
                         _cooldown[entry] = time.monotonic() + COOLDOWN_S
                     elif (isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500):
                         _cooldown[entry] = time.monotonic() + BROKEN_COOLDOWN_S  # e.g. unknown model, bad key
+                    elif isinstance(e, httpx.HTTPStatusError) and e.response.status_code >= 500:
+                        _cooldown[entry] = time.monotonic() + COOLDOWN_S  # overloaded (503): rest it briefly
                     log.warning("%s failed (%s: %s), trying next model", entry, type(e).__name__, str(e)[:200])
                     last = e
             if not done and fallback is not None:
