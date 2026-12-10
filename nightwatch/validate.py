@@ -171,7 +171,8 @@ def validate(ev: Any) -> None:
         raise Bad(INVALID)
     if not is_int(ev["seq"]) or ev["seq"] < 1:
         raise Bad(INVALID)
-    if parse_ts(ev["ts"]) is None or parse_ts(ev["received_at"]) is None:
+    ts, rcv = parse_ts(ev["ts"]), parse_ts(ev["received_at"])
+    if ts is None or rcv is None or rcv < ts:  # received_at is never earlier than ts
         raise Bad(INVALID)
     for spec in FIELDS[t]:
         n, kind = spec[0], spec[1]

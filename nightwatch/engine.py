@@ -49,6 +49,7 @@ class Night:
         self.responses: dict[int, tuple[int, dict]] = {}
         self.payloads: dict[int, str] = {}
         self.pending: dict[int, tuple[dict, asyncio.Future, str]] = {}
+        self.inflight: dict[int, tuple[asyncio.Future, str]] = {}  # popped from pending, being processed
         self.given_up: set[int] = set()
         self.lock = asyncio.Lock()
         self.gap_task: Optional[asyncio.Task] = None
@@ -67,6 +68,11 @@ class Night:
             if self.pending[seq][2] != c:
                 return 409, {"error": "PAYLOAD_MISMATCH"}
             return await asyncio.shield(self.pending[seq][1])
+        if seq in self.inflight:  # duplicate of the event being processed right now
+            fut, pc = self.inflight[seq]
+            if pc != c:
+                return 409, {"error": "PAYLOAD_MISMATCH"}
+            return await asyncio.shield(fut)
         if seq in self.given_up or seq < self.next_seq:
             return 409, {"error": "STALE_SEQ"}
         fut = asyncio.get_running_loop().create_future()
@@ -83,6 +89,7 @@ class Night:
             while self.next_seq in self.pending:
                 seq = self.next_seq
                 ev, fut, c = self.pending.pop(seq)
+                self.inflight[seq] = (fut, c)
                 try:
                     resp = await self.process(ev)
                 except Exception:  # never leave a request hanging
@@ -90,6 +97,7 @@ class Night:
                     resp = 500, {"error": "INTERNAL"}
                 self.responses[seq] = resp
                 self.payloads[seq] = c
+                self.inflight.pop(seq, None)
                 self.next_seq = seq + 1
                 if not fut.done():
                     fut.set_result(resp)

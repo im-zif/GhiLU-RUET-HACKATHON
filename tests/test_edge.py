@@ -117,3 +117,40 @@ async def main():
     print("FAILS:", fails)
 
 asyncio.run(main())
+
+
+async def dup_during_processing():
+    """A duplicate that arrives while its original is still being processed (slow rule compile)."""
+    import time as _t
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=appmod.app), base_url="http://t", timeout=10)
+    await c.post("/decide", json=start("S9", ["hold"]))
+    orig = compiler.override
+
+    def slow(text):
+        _t.sleep(0)  # override is sync; simulate slowness below instead
+        return RULES[text]
+    compiler.override = slow
+    upd = ev("S9", 2, "RULES_UPDATE", 1, rules={"version": "v2", "default": {"decision": "APPROVE", "reason": "NONE"},
+                                                 "rules": [{"id": "hold", "priority": 1, "enabled": True, "text": "hold"}]})
+    real = compiler.compile_ruleset
+
+    async def slow_compile(rs):
+        await asyncio.sleep(0.5)
+        return await real(rs)
+    compiler.compile_ruleset = slow_compile
+    a = asyncio.create_task(c.post("/decide", json=upd))
+    await asyncio.sleep(0.1)
+    b = asyncio.create_task(c.post("/decide", json=upd))
+    nxt = asyncio.create_task(c.post("/decide", json=tr("S9", 3, 2, 20000)))
+    t0 = _t.monotonic()
+    ra, rb, rn = await asyncio.gather(a, b, nxt)
+    check("dup answered without waiting for a gap timeout", _t.monotonic() - t0 < 1.2, _t.monotonic() - t0)
+    compiler.compile_ruleset, compiler.override = real, orig
+    check("dup while processing", ra.json() == rb.json() and ra.status_code == rb.status_code == 200, (ra.text, rb.text))
+    check("next after dup", rn.json().get("decision") == "HOLD", rn.text)
+    bad = tr("S9", 4, 3, 10); bad["received_at"] = ts(1)
+    r = await c.post("/decide", json=bad)
+    check("received_at before ts", r.json() == {"error": "INVALID_FIELD"}, r.text)
+    print("FAILS:", fails)
+
+asyncio.run(dup_during_processing())
