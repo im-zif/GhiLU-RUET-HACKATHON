@@ -2,7 +2,7 @@
 
 A FastAPI service with `GET /health` and `POST /decide`. It keeps one in-memory state per `session_id` (one simulated night),
 puts events back in `seq` order, answers duplicates from storage, applies the bank pipeline and the live fraud rules, and
-turns the desk's spoken English rules into exact rules with free LLM APIs (Google Gemini, Groq, NVIDIA-hosted MiniMax and Kimi, Z.ai GLM, OpenRouter) as a fallback stack.
+turns the desk's spoken English rules into exact rules with free LLM APIs used as a fallback stack (Groq first, then Google Gemini and Z.ai GLM).
 
 ## How it works
 
@@ -26,12 +26,11 @@ in evaluation order, without duplicates and without `NONE` (or `["NONE"]` if not
 
 ```
 pip install -r requirements.txt
-export GEMINI_API_KEY=...      # free, aistudio.google.com
+# put the keys in a .env file (copy .env.example) or export them:
 export GROQ_API_KEY=...        # free, console.groq.com
-export NVIDIA_API_KEY=...      # free (phone verification), build.nvidia.com
+export GEMINI_API_KEY=...      # free, aistudio.google.com
 export ZAI_API_KEY=...         # free GLM Flash models, z.ai
-export OPENROUTER_API_KEY=...  # free :free models, openrouter.ai
-# any subset works; models without a key are skipped
+# optional: NVIDIA_API_KEY, OPENROUTER_API_KEY. Any subset works; models without a key are skipped
 uvicorn nightwatch.app:app --port 8000 --workers 1
 ```
 
@@ -39,9 +38,8 @@ Use **one worker**: all state is in memory.
 
 Settings (environment variables): `NW_LLM_STACK` (comma-separated `provider:model[@reasoning_effort]`, providers `gemini`, `groq`, `nvidia`, `zai`, `openrouter`;
 the default list is `DEFAULT_STACK` in `nightwatch/compiler.py`, starting with Groq `openai/gpt-oss-120b`),
-`NW_ATTEMPT_TIMEOUT` (default `3.5`), `NW_RATE_LIMIT_COOLDOWN` (default `30`),
-`NW_COMPILE_TIMEOUT` seconds for a whole ruleset (default `6.5`; the grader allows 8 s per request),
-
+`NW_ATTEMPT_TIMEOUT` (default `3.5`), `NW_RATE_LIMIT_COOLDOWN` (default `30`), `NW_BROKEN_COOLDOWN` (default `600`),
+`NW_COMPILE_TIMEOUT` seconds for a whole ruleset (default `6.5`; the grader allows 8 s per request).
 
 ## Test
 
@@ -50,17 +48,40 @@ python tests/test_edge.py                                   # validation, orderi
 python tests/replay.py Night_Watch_Night_0.json --mock      # Night 0 with the published compiled rules (no key)
 python tests/replay.py Night_Watch_Night_0.json             # Night 0 through the real LLM compiler (needs the API keys)
 python tests/replay.py Night_Watch_Night_0.json --url https://<your-app>   # against the deployed service
-python tests/check_models.py Night_Watch_Night_0.json   # which models translate Night 0 correctly, and how fast
+python tests/check_models.py Night_Watch_Night_0.json       # which models translate Night 0 correctly, and how fast
 ```
 
 ## Deploy (Render, free)
 
 New Web Service from this repo (or use `render.yaml`): build `pip install -r requirements.txt`, start
-`uvicorn nightwatch.app:app --host 0.0.0.0 --port $PORT --workers 1`, set the API keys you have (`GEMINI_API_KEY`, `GROQ_API_KEY`, `NVIDIA_API_KEY`, `ZAI_API_KEY`, `OPENROUTER_API_KEY`). A `Dockerfile` and
+`uvicorn nightwatch.app:app --host 0.0.0.0 --port $PORT --workers 1`, set the API keys as environment variables (`GROQ_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`; optional `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`). If the code is in a subfolder of the repo, set Render's Root Directory to it. A `Dockerfile` and
 `Procfile` are included for Railway, Fly.io or Koyeb.
+
+## Results
+
+- Night 0 (`Night_Watch_Night_0.json`), replayed against the deployed service with real LLM translation: **7/7 deliveries match** (status and body).
+- `tests/test_edge.py`: 30+ checks pass (validation codes, duplicates incl. a duplicate arriving mid-processing, payload mismatch, out-of-order waves, 1.5 s gap give-up and `STALE_SEQ`, 30 parallel withdrawals without overdraft, FREEZE, hold capacity, analyst verdicts, confirmed-fraud payees, multi-rule decisions per the organizers' clarification).
+- Load: 8 nights at once, 31 concurrent events each, worst answer 0.07 s (rules engine only).
+- `tests/check_models.py` on Night 0 (10 Dec): Groq `gpt-oss-120b`, `qwen3.8-27b`, `gpt-oss-20b` correct in 1-2 s, so they lead the stack.
+
+## Design decisions
+
+- **One lock per night, strict seq order.** Every event is applied in `seq` order under the night's lock, so balances can never race; early events wait (at most `gap_timeout_ms`) inside their own HTTP request.
+- **Features computed on demand from the full history,** so a rule added mid-night sees everything that already happened.
+- **LLM only for translation, never for decisions.** Decisions are deterministic code; the model just turns English into the JSON rule language, and the result is schema-validated and sanity-checked against the text (numbers, quoted values, outcome words).
+- **Free-tier resilience:** one call per ruleset, translations cached by text, fallback across providers, cool-downs for rate-limited or overloaded models.
+
+## Team
+
+Both members designed, built, tested and deployed every part of this project together.
+
+| Member | GitHub |
+|---|---|
+| Pracurjo Chowdhury (team leader) | InsanePrach12 |
+| Imtiaz Asif | im-zif |
 
 ## Tech stack, AI tools and credits
 
 - Python 3.12, FastAPI, Uvicorn, httpx.
-- AI models at runtime (free tiers), translating the English rules into the rule language: Google Gemini (`gemini-3.8-flash`, `gemini-3.5-flash-lite`), Groq-hosted `openai/gpt-oss-120b` and `llama-3.3-70b-versatile`, NVIDIA-hosted MiniMax M3.1 Flash and Kimi K3.1 Pro, Z.ai `glm-4.7-flash` and `glm-4.5-flash`, and OpenRouter free models.
+- AI models at runtime (free tiers), translating the English rules into the rule language: Groq-hosted `openai/gpt-oss-120b`, `qwen/qwen3.8-27b` and `openai/gpt-oss-20b` first, then Google Gemini Flash models and Z.ai GLM Flash models as fallbacks.
 - AI coding assistant: Claude (Anthropic) was used to help write this code.
