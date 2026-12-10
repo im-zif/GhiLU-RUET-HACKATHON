@@ -7,5 +7,13 @@ services:
     startCommand: uvicorn nightwatch.app:app --host 0.0.0.0 --port $PORT --workers 1
     healthCheckPath: /health
     envVars:
-      - key: XAI_API_KEY
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: ZAI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
         sync: false

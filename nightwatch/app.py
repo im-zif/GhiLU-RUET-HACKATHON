@@ -19,6 +19,13 @@ def err(status: int, code: str) -> JSONResponse:
     return JSONResponse({"error": code}, status_code=status)
 
 
+@app.on_event("startup")
+async def _startup():
+    import asyncio
+    from . import compiler
+    asyncio.create_task(compiler.discover_models())
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}

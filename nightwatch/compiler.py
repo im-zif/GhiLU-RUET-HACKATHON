@@ -1,11 +1,11 @@
-"""Turns the desk's spoken English rules into compiled rules with xAI Grok models.
+"""Turns the desk's spoken English rules into compiled rules with free LLM APIs.
 
-One call per enabled rule, all in parallel, cached by text. Each rule tries the models in
-GROK_MODELS in order (a fallback stack): if a model errors, times out, or returns JSON that
-fails rules.validate_rule, the next model is tried with the time that is left.
+All not-yet-cached enabled rules of a ruleset go to the model in ONE call (saves free-tier
+quota), and the answer is checked by rules.validate_rule. Models are tried in the order of
+NW_LLM_STACK (a fallback stack): an error, rate limit, timeout or invalid answer moves to the
+next model with the time that is left. Every provider is called through its OpenAI-compatible
+chat-completions endpoint.
 """
-from __future__ import annotations
-
 import asyncio
 import json
 import logging
@@ -15,6 +15,7 @@ from typing import Optional
 
 from .features import BUILTINS, FEATURES
 from .rules import RuleShapeError, validate_rule
+from .sanity import problems
 
 log = logging.getLogger("nightwatch.compiler")
 
@@ -22,10 +23,32 @@ import time
 
 import httpx
 
-XAI_URL = os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1").rstrip("/") + "/chat/completions"
-MODELS = [m.strip() for m in os.environ.get("GROK_MODELS", "grok-4.7,grok-4.6,grok-4.5").split(",") if m.strip()]
+# provider -> (base URL, env var holding the key). All are OpenAI-compatible and free without a card.
+PROVIDERS = {
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    "nvidia": ("https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY"),
+    "zai": ("https://api.z.ai/api/paas/v4", "ZAI_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+}
+# entries: provider:model or provider:model@reasoning_effort. Entries whose key is not set are skipped,
+# and at startup entries whose model the provider does not list are dropped (see discover_models).
+DEFAULT_STACK = ",".join([
+    "gemini:gemini-3.8-flash@low",
+    "groq:openai/gpt-oss-120b@low",
+    "zai:glm-4.7-flash",
+    "nvidia:minimaxai/minimax-m3.1-flash",
+    "gemini:gemini-3.5-flash-lite@low",
+    "groq:llama-3.3-70b-versatile",
+    "zai:glm-4.5-flash",
+    "nvidia:moonshotai/kimi-k3.1-pro",
+    "openrouter:z-ai/glm-4.7-flash:free",
+    "openrouter:openrouter/free",
+])
+STACK = [x.strip() for x in os.environ.get("NW_LLM_STACK", DEFAULT_STACK).split(",") if x.strip()]
 TIMEOUT_S = float(os.environ.get("NW_COMPILE_TIMEOUT", "6.5"))  # whole ruleset; the grader allows 8 s
-RESERVE_S = float(os.environ.get("NW_FALLBACK_RESERVE", "1.5"))  # time kept back for each later model
+ATTEMPT_S = float(os.environ.get("NW_ATTEMPT_TIMEOUT", "3.5"))  # most one model may take
+COOLDOWN_S = float(os.environ.get("NW_RATE_LIMIT_COOLDOWN", "30"))  # skip a model this long after a 429 or timeout
 
 EVENT_FIELDS = """\
 event.type (event type keyword), event.amount (integer Taka), event.account_id (customer's own account),
@@ -59,8 +82,9 @@ def _feature_lines() -> str:
 
 SYSTEM = f"""You compile a bank risk desk's spoken English fraud rules into an exact JSON rule.
 
-OUTPUT: only one JSON object, no prose, no code fences:
-{{"when": <condition>, "then": {{"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": <reason>, "freeze": true|false}}, "stop": true|false}}
+You get one or more rules, each with an id. OUTPUT: only one JSON object, no prose, no code fences:
+{{"rules": [{{"id": <the rule's id>, "when": <condition>, "then": {{"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": <reason>, "freeze": true|false}}, "stop": true|false}}, ...]}}
+Translate every rule on its own; rules never refer to each other.
 condition := {{"fact": <keyword>, "op": <op>, "value": <value>}} | {{"all": [condition,...]}} | {{"any": [condition,...]}} | {{"not": condition}}
 reason := ACCOUNT_TAKEOVER ("as an account takeover") | MULE_ACTIVITY ("as mule activity") | SOCIAL_ENGINEERING_SCAM ("as a social engineering scam") | CARD_TESTING ("as card testing") | DORMANT_REACTIVATION ("as a dormant reactivation") | NONE ("with no fraud reason")
 decision words: approve it -> APPROVE, hold it (for the analysts) -> HOLD, decline it -> DECLINE.
@@ -96,13 +120,13 @@ IMPORTANT: If the text mentions something that no keyword above defines exactly 
 Never substitute a nearby window or a similar feature. Translate the text literally even if it looks like a mistake; add nothing.
 
 EXAMPLE 1 text: "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."
-OUTPUT: {{"when": {{"all": [{{"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}}, {{"fact": "counterparty.is_new", "op": "eq", "value": true}}, {{"any": [{{"fact": "event.amount", "op": "gte", "value": 50000}}, {{"fact": "f.out_count_10m", "op": "gte", "value": 1}}]}}]}}, "then": {{"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": true}}, "stop": true}}
+RULE (the "when/then/stop" of its entry): {{"when": {{"all": [{{"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}}, {{"fact": "counterparty.is_new", "op": "eq", "value": true}}, {{"any": [{{"fact": "event.amount", "op": "gte", "value": 50000}}, {{"fact": "f.out_count_10m", "op": "gte", "value": 1}}]}}]}}, "then": {{"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": true}}, "stop": true}}
 
 EXAMPLE 2 text: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
-OUTPUT: {{"when": {{"all": [{{"fact": "f.failed_logins_45m", "op": "gte", "value": 2}}, {{"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}}]}}, "then": {{"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": false}}, "stop": false}}
+RULE: {{"when": {{"all": [{{"fact": "f.failed_logins_45m", "op": "gte", "value": 2}}, {{"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}}]}}, "then": {{"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": false}}, "stop": false}}
 """
 
-_cache: dict[str, dict] = {}
+_cache: dict[str, dict] = {}  # rule text -> compiled body
 _http: Optional[httpx.AsyncClient] = None
 
 
@@ -122,68 +146,144 @@ def _extract_json(text: str) -> dict:
     return json.loads(text[start:end + 1])
 
 
-async def _ask(model: str, text: str, timeout: float) -> dict:
-    key = os.environ.get("XAI_API_KEY")
+def _parse(entry: str) -> tuple[str, str, str]:
+    provider, _, model = entry.partition(":")
+    if "@" in model:
+        model, _, effort = model.rpartition("@")
+    else:
+        effort = ""
+    return provider, model, effort
+
+
+_cooldown: dict[str, float] = {}  # entry -> monotonic time until which it is skipped
+_dropped: set[str] = set()  # entries whose model the provider does not offer
+
+
+class RateLimited(Exception):
+    pass
+
+
+async def discover_models() -> None:
+    """Best effort, at startup: drop stack entries whose model the provider does not list."""
+    by_provider: dict[str, list[str]] = {}
+    for e in STACK:
+        by_provider.setdefault(_parse(e)[0], []).append(e)
+
+    async def check(provider: str, entries: list[str]) -> None:
+        if provider not in PROVIDERS:
+            return
+        base, key = _base(provider), os.environ.get(PROVIDERS[provider][1])
+        if not key:
+            return
+        try:
+            r = await _client().get(f"{base}/models", headers={"Authorization": f"Bearer {key}"}, timeout=10)
+            r.raise_for_status()
+            ids = {m.get("id", "") for m in r.json().get("data", [])}
+            ids |= {i.split("/", 1)[1] for i in ids if i.startswith("models/")}  # Gemini lists "models/<id>"
+        except Exception as e:  # noqa: BLE001 - keep every entry if the list is unavailable
+            log.info("could not list %s models (%s); keeping its entries", provider, type(e).__name__)
+            return
+        if not ids:
+            return
+        for e in entries:
+            if _parse(e)[1] not in ids:
+                _dropped.add(e)
+                log.warning("dropping %s: model not offered by %s", e, provider)
+
+    await asyncio.gather(*(check(p, es) for p, es in by_provider.items()))
+    log.info("LLM stack in use: %s", [e for e in STACK if e not in _dropped and _has_key(e)])
+
+
+def _base(provider: str) -> str:
+    return os.environ.get(f"NW_BASE_{provider.upper()}", PROVIDERS[provider][0])  # override for tests
+
+
+def _has_key(entry: str) -> bool:
+    p = PROVIDERS.get(_parse(entry)[0])
+    return bool(p and os.environ.get(p[1]))
+
+
+async def _ask(entry: str, rules: list[dict], timeout: float) -> dict:
+    provider, model, effort = _parse(entry)
+    if provider not in PROVIDERS:
+        raise RuntimeError(f"unknown provider {provider}")
+    base, key_env = _base(provider), PROVIDERS[provider][1]
+    key = os.environ.get(key_env)
     if not key:
-        raise RuntimeError("XAI_API_KEY is not set")
-    r = await _client().post(
-        XAI_URL,
-        headers={"Authorization": f"Bearer {key}"},
-        json={
-            "model": model,
-            "temperature": 0,
-            "max_tokens": 4000,
-            "messages": [
-                {"role": "system", "content": SYSTEM},
-                {"role": "user", "content": f"Rule text:\n{text}"},
-            ],
-        },
-        timeout=timeout,
-    )
+        raise RuntimeError(f"{key_env} is not set")
+    user = "Rules:\n" + "\n".join(json.dumps({"id": r["id"], "text": r["text"]}, ensure_ascii=False) for r in rules)
+    body = {
+        "model": model,
+        "temperature": 0,
+        "max_tokens": 8000,
+        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+    }
+    if effort:
+        body["reasoning_effort"] = effort
+    r = await _client().post(f"{base}/chat/completions", headers={"Authorization": f"Bearer {key}"},
+                             json=body, timeout=timeout)
+    if r.status_code == 429:
+        raise RateLimited("429")
     r.raise_for_status()
     content = r.json()["choices"][0]["message"]["content"]
-    if isinstance(content, list):  # some APIs return content parts
+    if isinstance(content, list):
         content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-    return _extract_json(content)
+    out = _extract_json(content or "")
+    by_id = {x.get("id"): x for x in out.get("rules", []) if isinstance(x, dict)}
+    return by_id
 
 
 # Hook for tests: a function text -> body dict used instead of the models.
 override: Optional[callable] = None
 
 
-async def compile_rule(meta: dict, deadline: float) -> dict:
-    text = meta["text"]
-    if override is not None:
-        return validate_rule(meta, override(text))
-    if text in _cache:
-        return validate_rule(meta, _cache[text])
-    last: Exception = RuntimeError("no models configured")
-    for i, model in enumerate(MODELS):
-        left = deadline - time.monotonic()
-        later = len(MODELS) - i - 1
-        budget = left - RESERVE_S * later if later else left
-        if budget < 0.5:
-            budget = left if left > 0.5 else 0
-        if budget <= 0:
-            break
-        try:
-            body = await _ask(model, text, budget)
-            compiled = validate_rule(meta, body)
-            _cache[text] = body
-            return compiled
-        except Exception as e:  # noqa: BLE001 - any failure moves to the next model
-            log.warning("rule %s: %s failed (%s: %s), trying next model",
-                        meta.get("id"), model, type(e).__name__, str(e)[:200])
-            last = e
-    raise last
-
-
 async def compile_ruleset(rs: dict) -> list[dict]:
     """Returns compiled enabled rules sorted by (priority, id). Raises on failure."""
     enabled = [r for r in rs.get("rules", []) if r.get("enabled", True)]
-    deadline = time.monotonic() + TIMEOUT_S
-    compiled = await asyncio.wait_for(
-        asyncio.gather(*(compile_rule(r, deadline) for r in enabled)), timeout=TIMEOUT_S + 0.5
-    )
+    if override is not None:
+        compiled = [validate_rule(r, override(r["text"])) for r in enabled]
+    else:
+        todo = [r for r in enabled if r["text"] not in _cache]
+        if todo:
+            deadline = time.monotonic() + TIMEOUT_S
+            last: Exception = RuntimeError("no models configured")
+            done = False
+            fallback = None
+            for entry in STACK:
+                if entry in _dropped or not _has_key(entry) or _cooldown.get(entry, 0) > time.monotonic():
+                    continue
+                left = deadline - time.monotonic()
+                budget = min(ATTEMPT_S, left)
+                if budget <= 0.3:
+                    break
+                try:
+                    by_id = await _ask(entry, todo, budget)
+                    fresh = {}
+                    issues = []
+                    for r in todo:
+                        compiled_r = validate_rule(r, by_id[r["id"]])  # raises if missing or malformed
+                        fresh[r["text"]] = by_id[r["id"]]
+                        issues += [f'{r["id"]}: {p}' for p in problems(r["text"], compiled_r)]
+                    if issues:
+                        # keep the first well-formed answer in case every model trips the check
+                        if fallback is None:
+                            fallback = (entry, fresh)
+                        raise ValueError("sanity check: " + "; ".join(issues))
+                    _cache.update(fresh)
+                    log.info("compiled %d rule(s) with %s", len(todo), entry)
+                    done = True
+                    break
+                except Exception as e:  # noqa: BLE001 - any failure moves to the next model
+                    if isinstance(e, (RateLimited, httpx.TimeoutException)):
+                        _cooldown[entry] = time.monotonic() + COOLDOWN_S
+                    log.warning("%s failed (%s: %s), trying next model", entry, type(e).__name__, str(e)[:200])
+                    last = e
+            if not done and fallback is not None:
+                log.warning("no answer passed the sanity check; using %s's answer", fallback[0])
+                _cache.update(fallback[1])
+                done = True
+            if not done:
+                raise last
+        compiled = [validate_rule(r, _cache[r["text"]]) for r in enabled]
     compiled.sort(key=lambda r: (r["priority"], r["id"]))
     return compiled
