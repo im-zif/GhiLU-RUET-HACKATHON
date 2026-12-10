@@ -34,13 +34,18 @@ PROVIDERS = {
 # entries: provider:model or provider:model@reasoning_effort. Entries whose key is not set are skipped,
 # and at startup entries whose model the provider does not list are dropped (see discover_models).
 DEFAULT_STACK = ",".join([
-    "gemini:gemini-3.8-flash@low",
     "groq:openai/gpt-oss-120b@low",
+    "gemini:gemini-3.8-flash@low",
+    "groq:openai/gpt-oss-20b@low",
+    "gemini:gemini-3.7-flash@low",
     "zai:glm-4.7-flash",
-    "nvidia:minimaxai/minimax-m3.1-flash",
-    "gemini:gemini-3.5-flash-lite@low",
-    "groq:llama-3.3-70b-versatile",
+    "groq:qwen/qwen3.8-27b",
+    "gemini:gemini-3.6-flash@minimal",
     "zai:glm-4.5-flash",
+    "gemini:gemini-2.5-flash",
+    "gemini:gemini-3.5-flash-lite@minimal",
+    "groq:llama-3.3-70b-versatile",
+    "nvidia:minimaxai/minimax-m3.1-flash",
     "nvidia:moonshotai/kimi-k3.1-pro",
     "openrouter:z-ai/glm-4.7-flash:free",
     "openrouter:openrouter/free",
@@ -48,7 +53,8 @@ DEFAULT_STACK = ",".join([
 STACK = [x.strip() for x in os.environ.get("NW_LLM_STACK", DEFAULT_STACK).split(",") if x.strip()]
 TIMEOUT_S = float(os.environ.get("NW_COMPILE_TIMEOUT", "6.5"))  # whole ruleset; the grader allows 8 s
 ATTEMPT_S = float(os.environ.get("NW_ATTEMPT_TIMEOUT", "3.5"))  # most one model may take
-COOLDOWN_S = float(os.environ.get("NW_RATE_LIMIT_COOLDOWN", "30"))  # skip a model this long after a 429 or timeout
+COOLDOWN_S = float(os.environ.get("NW_RATE_LIMIT_COOLDOWN", "30"))
+BROKEN_COOLDOWN_S = float(os.environ.get("NW_BROKEN_COOLDOWN", "600"))  # after a 4xx other than 429 (e.g. unknown model)  # skip a model this long after a 429 or timeout
 
 EVENT_FIELDS = """\
 event.type (event type keyword), event.amount (integer Taka), event.account_id (customer's own account),
@@ -156,7 +162,8 @@ def _parse(entry: str) -> tuple[str, str, str]:
 
 
 _cooldown: dict[str, float] = {}  # entry -> monotonic time until which it is skipped
-_dropped: set[str] = set()  # entries whose model the provider does not offer
+_dropped: set[str] = set()  # entries removed from use (kept for compatibility; discovery no longer drops)
+offered: dict[str, list[str]] = {}  # provider -> model ids it lists (filled by discover_models)
 
 
 class RateLimited(Exception):
@@ -164,7 +171,7 @@ class RateLimited(Exception):
 
 
 async def discover_models() -> None:
-    """Best effort, at startup: drop stack entries whose model the provider does not list."""
+    """Best effort, at startup: log which models each provider offers (nothing is dropped)."""
     by_provider: dict[str, list[str]] = {}
     for e in STACK:
         by_provider.setdefault(_parse(e)[0], []).append(e)
@@ -185,10 +192,11 @@ async def discover_models() -> None:
             return
         if not ids:
             return
+        offered[provider] = sorted(ids)
+        low = {i.lower() for i in ids}
         for e in entries:
-            if _parse(e)[1] not in ids:
-                _dropped.add(e)
-                log.warning("dropping %s: model not offered by %s", e, provider)
+            if _parse(e)[1].lower() not in low:
+                log.warning("%s is not in %s's model list; it will still be tried", e, provider)
 
     await asyncio.gather(*(check(p, es) for p, es in by_provider.items()))
     log.info("LLM stack in use: %s", [e for e in STACK if e not in _dropped and _has_key(e)])
@@ -276,6 +284,8 @@ async def compile_ruleset(rs: dict) -> list[dict]:
                 except Exception as e:  # noqa: BLE001 - any failure moves to the next model
                     if isinstance(e, (RateLimited, httpx.TimeoutException)):
                         _cooldown[entry] = time.monotonic() + COOLDOWN_S
+                    elif (isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500):
+                        _cooldown[entry] = time.monotonic() + BROKEN_COOLDOWN_S  # e.g. unknown model, bad key
                     log.warning("%s failed (%s: %s), trying next model", entry, type(e).__name__, str(e)[:200])
                     last = e
             if not done and fallback is not None:

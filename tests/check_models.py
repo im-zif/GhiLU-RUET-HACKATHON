@@ -34,6 +34,9 @@ def rules_of(night):
 async def main(path):
     rules = rules_of(json.loads(Path(path).read_text(encoding="utf-8")))
     await compiler.discover_models()
+    for prov, ids in compiler.offered.items():
+        print(f"{prov} offers: {', '.join(ids)}")
+    print()
     for entry in compiler.STACK:
         if entry in compiler._dropped or not compiler._has_key(entry):
             print(f"SKIP  {entry} (no key or not offered)")
@@ -41,6 +44,7 @@ async def main(path):
         t = time.monotonic()
         try:
             by_id = await compiler._ask(entry, rules, 30)
+            elapsed = time.monotonic() - t
             bad = []
             for r in rules:
                 got = validate_rule(r, by_id[r["id"]])
@@ -48,6 +52,8 @@ async def main(path):
                 if got != want:
                     bad.append(r["id"])
             status = "OK   " if not bad else f"WRONG {bad}"
+            if not bad and elapsed > compiler.ATTEMPT_S:
+                status = "SLOW "  # correct, but too slow for the service's per-model limit
         except Exception as e:  # noqa: BLE001
             status = f"ERROR {type(e).__name__}: {str(e)[:120]}"
         print(f"{status}  {entry}  {time.monotonic() - t:.1f}s")
