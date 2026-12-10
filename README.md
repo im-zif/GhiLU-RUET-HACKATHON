@@ -17,9 +17,10 @@ turns the desk's spoken English rules into exact rules with free LLM APIs (Googl
 | English compiler | `nightwatch/compiler.py` | One call per ruleset for all rules not yet cached (saves free-tier quota), through each provider's OpenAI-compatible endpoint; the JSON answer is validated rule by rule. Models are tried in the order of `NW_LLM_STACK` (see below); an error, rate limit, timeout or invalid answer moves to the next model, each attempt capped at 3.5 s and the whole ruleset at 6.5 s. Models without a key are skipped, a model that hit a rate limit or timed out is skipped for 30 s, and at startup models a provider does not list are dropped. If all fail: `422 COMPILATION_FAILED`. |
 | Sanity check | `nightwatch/sanity.py` | Rejects a translation whose numbers, quoted values, decision, reason, freeze or stop flag do not match the English text, so the next model is tried. If no model passes, the first well-formed answer is used. |
 
-**Assumption.** When several rules match without a stop, the decision is the most severe one (DECLINE > HOLD > APPROVE),
-and `reason_codes` are the matched rules' reasons in evaluation order, without duplicates and without `NONE` (or `["NONE"]` if
-nothing else). The statement does not spell this out. Change it in `Night.process` if the organizers clarify.
+**Several matching rules** (organizers' clarification, 10 Dec): the decision is the strictest one among the matched rules
+(DECLINE > HOLD > APPROVE), and `reason_codes` holds the reasons of only those matched rules whose decision is the winning one,
+in evaluation order, without duplicates and without `NONE` (or `["NONE"]` if nothing else). A duplicate is the same
+`session_id`, `seq` and payload; `received_at` may differ.
 
 ## Run locally
 

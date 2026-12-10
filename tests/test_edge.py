@@ -154,3 +154,24 @@ async def dup_during_processing():
     print("FAILS:", fails)
 
 asyncio.run(dup_during_processing())
+
+
+async def multi_match():
+    RULES["d1"] = {"when": {"fact": "event.amount", "op": "gte", "value": 1},
+                   "then": {"decision": "HOLD", "reason": "CARD_TESTING"}, "stop": False}
+    RULES["d2"] = {"when": {"fact": "event.amount", "op": "gte", "value": 1},
+                   "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY"}, "stop": False}
+    RULES["d3"] = {"when": {"fact": "event.amount", "op": "gte", "value": 1},
+                   "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER"}, "stop": False}
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=appmod.app), base_url="http://t", timeout=10)
+    await c.post("/decide", json=start("S10", ["d1", "d2", "d3"]))
+    b = (await c.post("/decide", json=tr("S10", 2, 1, 5))).json()
+    check("strictest wins, reasons from winning decision only",
+          b["decision"] == "DECLINE" and b["reason_codes"] == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]
+          and b["matched_rules"] == ["d1", "d2", "d3"], b)
+    e = tr("S10", 3, 2, 5); await c.post("/decide", json=e)
+    e2 = dict(e, received_at=ts(9)); r = await c.post("/decide", json=e2)
+    check("duplicate with different received_at", r.status_code == 200, r.text)
+    print("FAILS:", fails)
+
+asyncio.run(multi_match())
